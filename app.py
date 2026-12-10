@@ -1,8 +1,16 @@
 import os
+import warnings
 import joblib
 import pandas as pd
 import altair as alt
 import streamlit as st
+from sklearn.compose import ColumnTransformer
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.exceptions import InconsistentVersionWarning
+from sklearn.impute import SimpleImputer
+from sklearn.model_selection import train_test_split
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
 # ==========================================
 # PAGE CONFIG
@@ -133,10 +141,81 @@ def load_dataset(path: str) -> pd.DataFrame:
     return raw
 
 
+def train_rf_bundle(data_path: str) -> dict:
+    """Train the Random Forest pipeline from dataset as a version-safe fallback."""
+    raw = pd.read_csv(data_path)
+    raw["Delivery_Complications"] = raw["Delivery_Complications"].fillna("Not recorded")
+
+    numeric_features = [
+        "Birth_Weight_kg",
+        "Gestational_Age_weeks",
+        "Maternal_Age_years",
+        "Antenatal_Visits",
+        "Breastfeeding_Initiation_hrs",
+    ]
+    categorical_features = ["Delivery_Complications", "Place_of_Delivery"]
+    predictor_features = numeric_features + categorical_features
+
+    X = raw[predictor_features].copy()
+    y = (raw["Neonatal_Outcome"] == "Died").astype(int)
+
+    numeric_transformer = Pipeline(
+        steps=[("imputer", SimpleImputer(strategy="median")), ("scaler", StandardScaler())]
+    )
+    categorical_transformer = Pipeline(
+        steps=[
+            ("imputer", SimpleImputer(strategy="most_frequent")),
+            ("onehot", OneHotEncoder(handle_unknown="ignore")),
+        ]
+    )
+    preprocessor = ColumnTransformer(
+        transformers=[
+            ("num", numeric_transformer, numeric_features),
+            ("cat", categorical_transformer, categorical_features),
+        ]
+    )
+
+    X_train, _, y_train, _ = train_test_split(
+        X, y, test_size=0.20, random_state=42, stratify=y
+    )
+
+    rf_pipeline = Pipeline(
+        steps=[
+            ("preprocessing", preprocessor),
+            (
+                "model",
+                RandomForestClassifier(
+                    n_estimators=400,
+                    max_depth=6,
+                    min_samples_leaf=3,
+                    class_weight="balanced_subsample",
+                    random_state=42,
+                    n_jobs=-1,
+                ),
+            ),
+        ]
+    )
+    rf_pipeline.fit(X_train, y_train)
+    return {
+        "model": rf_pipeline,
+        "features": predictor_features,
+        "target_mapping": {"Alive": 0, "Died": 1},
+    }
+
+
 @st.cache_resource
-def load_model_bundle(path: str) -> dict:
-    """Load serialized Random Forest pipeline bundle."""
-    return joblib.load(path)
+def load_model_bundle(model_path: str, data_path: str) -> dict:
+    """Load serialized model bundle, retraining cleanly if missing or scikit-learn versions differ."""
+    if os.path.exists(model_path):
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", InconsistentVersionWarning)
+                loaded = joblib.load(model_path)
+            if isinstance(loaded, dict) and "model" in loaded:
+                return loaded
+        except Exception:
+            pass
+    return train_rf_bundle(data_path)
 
 
 @st.cache_data
@@ -165,12 +244,8 @@ if not os.path.exists(DATA_PATH):
     st.error("Dataset tidak ditemukan (`neonatal_mortality_dataset.csv`).")
     st.stop()
 
-if not os.path.exists(MODEL_PATH):
-    st.error("Model belum tersedia (`neonatal_rf_model.joblib`). Jalankan notebook dan simpan model terlebih dahulu.")
-    st.stop()
-
 df = load_dataset(DATA_PATH)
-bundle = load_model_bundle(MODEL_PATH)
+bundle = load_model_bundle(MODEL_PATH, DATA_PATH)
 model = bundle["model"]
 
 model_comp_df = load_optional_csv(MODEL_COMP_PATH)
